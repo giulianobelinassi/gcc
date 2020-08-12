@@ -216,6 +216,11 @@ sanitize_code_type flag_sanitize_trap
 Variable
 bool dump_base_name_prefixed = false
 
+; Number of jobs to run in parallel (N, jobserver, or auto).
+fparallel-jobs=
+Common Driver RejectNegative Joined Var(flag_parallel_jobs)
+Compiles in parallel with a number of parallel jobs, or jobserver.
+
 ; What subset of registers should be zeroed on function return
 Variable
 unsigned int flag_zero_call_used_regs
@@ -4108,5 +4113,9 @@ Use caller save register across calls if possible.
 fext-dce
 Common Var(flag_ext_dce, 1) Optimization Init(0)
 Perform dead code elimination on zero and sign extensions with special dataflow analysis.
+
+fsplit-outputs=
+Common Joined Var(split_outputs)
+-fsplit-outputs=<tempfile>  Filename in which current Compilation Unit will be split to.
 
 ; This comment is to ensure we retain the blank line above.

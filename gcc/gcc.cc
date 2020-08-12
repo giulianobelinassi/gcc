@@ -372,6 +372,74 @@ static struct obstack obstack;
 
 static struct obstack collect_obstack;
 
+/* This is used to store new argv arrays created dinamically to avoid memory
+   leaks.  */
+
+class extra_arg_storer
+{
+  public:
+
+    /* Initialize the vec with a default size.  */
+
+    extra_arg_storer ()
+      {
+	string_vec.create (8);
+	extra_args.create (64);
+      }
+
+    /* Create new array of strings of size N.  */
+    const char **create_new (size_t n)
+      {
+	const char **ret = XNEWVEC (const char *, n);
+	extra_args.safe_push (ret);
+	return ret;
+      }
+
+    char *create_string (size_t n)
+      {
+	char *ret = XNEWVEC (char, n);
+	string_vec.safe_push (ret);
+	return ret;
+      }
+
+    void store (char *str)
+      {
+	string_vec.safe_push (str);
+      }
+
+    ~extra_arg_storer ()
+      {
+	release_extra_args ();
+	release_string_vec ();
+      }
+
+
+  private:
+
+    /* Release all allocated strings.  */
+    void release_extra_args ()
+      {
+	size_t i;
+
+	for (i = 0; i < extra_args.length (); i++)
+	  free (extra_args[i]);
+	extra_args.release ();
+      }
+
+    void release_string_vec ()
+      {
+	size_t i;
+
+	for (i = 0; i < string_vec.length (); i++)
+	  free (string_vec[i]);
+	string_vec.release ();
+      }
+
+    /* Data structure to hold all arrays.  */
+    vec<const char **> extra_args;
+    vec<char *> string_vec;
+};
+
 /* Forward declaration for prototypes.  */
 struct path_prefix;
 struct prefix_list;
@@ -464,6 +532,8 @@ static const char *debug_level_greater_than_spec_func (int, const char **);
 static const char *dwarf_version_greater_than_spec_func (int, const char **);
 static const char *find_fortran_preinclude_file (int, const char **);
 static const char *join_spec_func (int, const char **);
+static const char *split_outputs_spec_function (int, const char **);
+static const char *asm_input_spec_function (int, const char **);
 static char *convert_white_space (char *);
 static char *quote_spec (char *);
 static char *quote_spec_arg (char *);
@@ -1325,6 +1395,7 @@ static const char *cc1_options =
  %{-version:--version}\
  %{-help=*:--help=%*}\
  %{!fsyntax-only:%{S:%W{o*}%{!o*:-o %w%b.s}}}\
+ %{fparallel-jobs=*:%{!E:%{!S:%:split-obj-outputs()}}}\
  %{fsyntax-only:-o %j} %{-param*}\
  %{coverage:-fprofile-arcs -ftest-coverage}\
  %{fprofile-arcs|fcondition-coverage|fpath-coverage|fprofile-generate*|coverage:\
@@ -1342,12 +1413,12 @@ static const char *invoke_as =
 #ifdef AS_NEEDS_DASH_FOR_PIPED_INPUT
 "%{!fwpa*:\
    %{fcompare-debug=*|fdump-final-insns=*:%:compare-debug-dump-opt()}\
-   %{!S:-o %|.s |\n as %(asm_options) %|.s %A }\
+   %{!S:-o %|.s |\n as %(asm_options) %:asm-input(%|.s) %A }\
   }";
 #else
 "%{!fwpa*:\
    %{fcompare-debug=*|fdump-final-insns=*:%:compare-debug-dump-opt()}\
-   %{!S:-o %|.s |\n as %(asm_options) %m.s %A }\
+   %{!S:-o %|.s |\n as %(asm_options) %:asm-input(%m.s) %A }\
   }";
 #endif
 
@@ -1833,6 +1904,8 @@ static const struct spec_function static_spec_functions[] =
   { "dwarf-version-gt",		dwarf_version_greater_than_spec_func },
   { "fortran-preinclude-file",	find_fortran_preinclude_file},
   { "join",			join_spec_func},
+  { "split-obj-outputs",	split_outputs_spec_function },
+  { "asm-input",		asm_input_spec_function },
 #ifdef EXTRA_SPEC_FUNCTIONS
   EXTRA_SPEC_FUNCTIONS
 #endif
@@ -2191,12 +2264,26 @@ static int have_o = 0;
 /* Was the option -E passed.  */
 static int have_E = 0;
 
+/* Was the option -S passed.  */
+static int have_S = 0;
+
 /* Pointer to output file name passed in with -o. */
 static const char *output_file = 0;
 
 /* Pointer to input file name passed in with -truncate.
    This file should be truncated after linking. */
 static const char *totruncate_file = 0;
+
+/* Set by %:asm-input(); so we know that the next argument is an asm
+   input.  */
+static bool next_arg_is_asm_input = false;
+
+/* Index in argbuf of the output file, or -1 if no output was found.  */
+static int output_file_index = -1;
+
+/* Index in argbuf of the input file given to the as, or -1 if no
+   output was found.  */
+static int asm_input_index = -1;
 
 /* This is the list of suffixes and codes (%g/%u/%U/%j) and the associated
    temp file.  If the HOST_BIT_BUCKET is used for %j, no entry is made for
@@ -2219,23 +2306,6 @@ static int execution_count;
 
 static int signal_count;
 
-/* Allocate the argument vector.  */
-
-static void
-alloc_args (void)
-{
-  argbuf.create (10);
-  at_file_argbuf.create (10);
-}
-
-/* Clear out the vector of arguments (after a command is executed).  */
-
-static void
-clear_args (void)
-{
-  argbuf.truncate (0);
-  at_file_argbuf.truncate (0);
-}
 
 /* Add one argument to the vector at the end.
    This is done when a space is seen or at the end of the line.
@@ -3318,6 +3388,285 @@ struct command
   const char **argv;		/* vector of args.  */
 };
 
+#define EMPTY_CMD(x) (!((x).prog))  /* Is the provided CMD empty?  */
+
+/* Check if arg is a call to as.  Return false if not, true if yes.  */
+
+static bool
+is_assembler (const char *arg)
+{
+  return strcmp (arg, "as") == 0;
+}
+
+/* Get argv[] array length.  */
+
+static int
+get_number_of_args (const char *argv[])
+{
+  int argc;
+
+  for (argc = 0; argv[argc] != NULL; argc++)
+    ;
+
+  return argc;
+}
+
+/* Accumulate each line in lines vec.  Return true if file exists, false if
+   not.  */
+
+static bool
+get_file_by_lines (extra_arg_storer *storer, vec<char *> *lines, const char *name)
+{
+  int buf_size = 64, len = 0;
+  char *buf = XNEWVEC (char, buf_size);
+
+
+  FILE *file = fopen (name, "r");
+
+  if (!file)
+    return false;
+
+  while (1)
+    {
+      if (!fgets (buf + len, buf_size, file))
+	{
+	  free (buf); /* Release buffer we created unecessarily.  */
+	  break;
+	}
+
+      len = strlen (buf);
+      if (buf[len - 1] == '\n') /* Check if we indeed read the entire line.  */
+	{
+	  buf[len - 1] = '\0';
+	  /* Yes.  Insert into the lines vector.  */
+	  lines->safe_push (buf);
+	  len = 0;
+
+	  /* Store the created string for future release.  */
+	  storer->store (buf);
+	  buf = XNEWVEC (char, buf_size);
+	}
+      else
+	{
+	  /* No.  Increase the buffer size and read again.  */
+	  buf = XRESIZEVEC (char, buf, buf_size * 2);
+	}
+    }
+
+  if (lines->length () == 0)
+    internal_error ("Empty file: %s", name);
+
+  fclose (file);
+  return true;
+}
+
+/* Language is one of three things:
+
+   1) The name of a real programming language.
+   2) NULL, indicating that no one has figured out
+   what it is yet.
+   3) '*', indicating that the file should be passed
+   to the linker.  */
+struct infile
+{
+  const char *name;
+  const char *language;
+  const char *temp_additional_asm;
+  struct compiler *incompiler;
+  bool compiled;
+  bool preprocessed;  bool artificial;
+};
+
+/* Also a vector of input files specified.  */
+
+static struct infile *infiles;
+static struct infile *current_infile = NULL;
+
+int n_infiles;
+
+static int n_infiles_alloc;
+
+static vec<const char *> temp_object_files;
+
+/* Get path to the configured ld.  */
+
+static const char *
+get_path_to_ld (void)
+{
+  const char *ret = find_a_program (LINKER_NAME);
+  if (!ret)
+    ret = "ld";
+
+  return ret;
+}
+
+/* Assembler in the container file are inserted as soon as they are ready.
+   Sort them so that builds are reproducible.  */
+
+static void
+sort_asm_files (vec <char *> *_lines)
+{
+  vec <char *> &lines = *_lines;
+  int i, n = lines.length ();
+  char **temp_buf = XALLOCAVEC (char *, n);
+
+  for (i = 0; i < n; i++)
+    temp_buf[i] = lines[i];
+
+  for (i = 0; i < n; i++)
+    {
+      char *no_str = strtok (temp_buf[i], " ");
+      char *name = strtok (NULL, "");
+
+      int pos = atoi (no_str);
+      lines[pos] = name;
+    }
+}
+
+/* Append -fsplit-output=<tempfile> to all calls to compilers.  Return true
+   if a additional call to LD is required to merge the resulting files.  */
+
+static void
+append_split_outputs (extra_arg_storer *storer,
+		      struct command *additional_ld,
+		      struct command **_commands,
+		      int *_n_commands)
+{
+  int i;
+
+  struct command *commands = *_commands;
+  int n_commands = *_n_commands;
+
+  if (is_assembler (commands[0].prog))
+    {
+      vec<char *> additional_asm_files;
+
+      struct command orig;
+      const char **orig_argv;
+      int orig_argc;
+      const char *orig_obj_file;
+
+      static const char *path_to_ld = NULL;
+
+      if (!current_infile->temp_additional_asm)
+	{
+	  /* Return because we did not create a additional-asm file for this
+	     input.  */
+
+	  return;
+	}
+
+      additional_asm_files.create (2);
+
+      if (!get_file_by_lines (storer, &additional_asm_files,
+			      current_infile->temp_additional_asm))
+	{
+	  additional_asm_files.release ();
+	  return; /* File not found.  This means that cc1* decided not to
+		      parallelize.  */
+	}
+
+      sort_asm_files (&additional_asm_files);
+
+      if (n_commands != 1)
+	fatal_error (input_location,
+		     "Auto parallelism is unsupported when piping commands");
+
+      if (!path_to_ld)
+	path_to_ld = get_path_to_ld ();
+
+      /* Get original command.  */
+      orig = commands[0];
+      orig_argv = commands[0].argv;
+      orig_argc = get_number_of_args (orig.argv);
+
+      /* Update commands array to include the extra `as' calls.  */
+      *_n_commands = additional_asm_files.length ();
+      n_commands = *_n_commands;
+
+      gcc_assert (n_commands > 0);
+      gcc_assert (asm_input_index > 0 && output_file_index > 0);
+
+      *_commands = XRESIZEVEC (struct command, *_commands, n_commands);
+      commands = *_commands;
+
+      for (i = 0; i < n_commands; i++)
+	{
+	  const char **argv = storer->create_new (orig_argc + 1);
+	  const char *temp_obj = make_temp_file ("additional-obj.o");
+	  record_temp_file (temp_obj, true, true);
+	  record_temp_file (additional_asm_files[i], true, true);
+
+	  memcpy (argv, orig_argv, (orig_argc + 1) * sizeof (const char *));
+
+	  orig_obj_file = argv[output_file_index];
+
+	  argv[asm_input_index]  = additional_asm_files[i];
+	  argv[output_file_index] = temp_obj;
+
+	  commands[i].prog = orig.prog;
+	  commands[i].argv = argv;
+
+	  temp_object_files.safe_push (temp_obj);
+	}
+
+	if (have_c)
+	  {
+	    unsigned int num_temp_objs = temp_object_files.length ();
+	    const char **argv = storer->create_new (num_temp_objs + 5);
+	    unsigned int j;
+
+	    argv[0] = path_to_ld;
+	    argv[1] = "-o";
+	    argv[2] = orig_obj_file;
+	    argv[3] = "-r";
+
+	    for (j = 0; j < num_temp_objs; j++)
+	      argv[j + 4] = temp_object_files[j];
+	    argv[j + 4] = NULL;
+
+	    additional_ld->prog = path_to_ld;
+	    additional_ld->argv = argv;
+
+	    if (!have_o)
+	      temp_object_files.truncate (0);
+	  }
+
+	additional_asm_files.release ();
+    }
+}
+
+DEBUG_FUNCTION void
+print_command (struct command *command)
+{
+  const char **argv;
+
+  for (argv = command->argv; *argv != NULL; argv++)
+    fprintf (stdout, " %s", *argv);
+  fputc ('\n', stdout);
+}
+
+DEBUG_FUNCTION void
+print_commands (int n, struct command *commands)
+{
+  int i;
+
+  for (i = 0; i < n; i++)
+    print_command (&commands[i]);
+}
+
+DEBUG_FUNCTION void
+print_argbuf ()
+{
+  int i;
+  const char *arg;
+
+  for (i = 0; argbuf.iterate (i, &arg); i++)
+    fprintf (stdout, "%s ", arg);
+  fputc ('\n', stdout);
+}
+
+
 /* Print what commands will run.  Return 0 if success, anything else on
    error.  */
 
@@ -3676,7 +4025,6 @@ parse_argbuf (vec <const_char_p> *argbuf_p, int *n)
   return commands;
 }
 
-
 /* Execute the command specified by the arguments on the current line of spec.
    When using pipes, this includes several piped-together commands
    with `|' between them.
@@ -3692,6 +4040,12 @@ execute (void)
   int n_commands;		 /* # of command.  */
   int ret = 0;
 
+  struct command additional_ld = {NULL, NULL};
+  extra_arg_storer storer;
+
+  struct command *commands_batch;
+  int n;
+
   gcc_assert (!processing_spec_function);
 
   if (wrapper_string)
@@ -3704,6 +4058,9 @@ execute (void)
 
   /* Parse the argbuf into several commands.  */
   commands = parse_argbuf (&argbuf, &n_commands);
+
+  if (!have_S && !have_E && flag_parallel_jobs)
+    append_split_outputs (&storer, &additional_ld, &commands, &n_commands);
 
   if (!wrapper_string)
     {
@@ -3731,22 +4088,56 @@ execute (void)
   append_valgrind (&to_be_released, n_commands, commands);
 #endif
 
-  /* Run each piped subprocess.  */
+  /* FIXME: Interact with GNU Jobserver if necessary.  */
 
-  pex = pex_init (PEX_USE_PIPES | ((report_times || report_times_to_file)
-				   ? PEX_RECORD_TIMES : 0),
-		  progname, temp_filename);
-  if (pex == NULL)
-    fatal_error (input_location, "%<pex_init%> failed: %m");
+  commands_batch = commands;
+  n = flag_parallel_jobs? 1: n_commands;
 
-  /* Lauch the commands.  */
-  async_launch_commands (pex, n_commands, commands);
+  for (int i = 0; i < n_commands; i += n)
+    {
+      /* Run each piped subprocess.  */
 
-  /* Await them to be done.  */
-  ret = await_commands_to_finish (pex, n_commands, commands);
+      pex = pex_init (PEX_USE_PIPES | ((report_times || report_times_to_file)
+				       ? PEX_RECORD_TIMES : 0),
+		      progname, temp_filename);
+      if (pex == NULL)
+	fatal_error (input_location, "%<pex_init%> failed: %m");
 
-  /* Cleanup.  */
-  pex_free (pex);
+      /* Lauch the commands.  */
+      async_launch_commands (pex, n, commands_batch);
+
+      /* Await them to be done.  */
+      ret |= await_commands_to_finish (pex, n, commands_batch);
+
+      commands_batch = commands_batch + n;
+
+      /* Cleanup.  */
+      pex_free (pex);
+    }
+
+
+  if (ret != 0)
+    goto cleanup;
+
+  /* Run extra ld call.  */
+  if (!EMPTY_CMD (additional_ld))
+    {
+      /* If we are here, we must be sure that we had at least two object
+	 files to link.  */
+      //gcc_assert (n_commands != 1);
+
+      pex = pex_init (PEX_USE_PIPES | ((report_times || report_times_to_file)
+				       ? PEX_RECORD_TIMES : 0),
+		      progname, temp_filename);
+
+      if (verbose_flag)
+	print_command (&additional_ld);
+
+      async_launch_commands (pex, 1, &additional_ld);
+      ret = await_commands_to_finish (pex, 1, &additional_ld);
+      pex_free (pex);
+    }
+
 
 #ifdef ENABLE_VALGRIND_CHECKING
   obstack_free (&to_be_released, NULL);
@@ -3761,7 +4152,7 @@ cleanup:
   return ret;
 }
 
-
+
 static struct switchstr *switches;
 
 static int n_switches;
@@ -3792,31 +4183,6 @@ static int n_switches_debug_check[2];
 static int n_switches_alloc_debug_check[2];
 
 static char *debug_check_temp_file[2];
-
-/* Language is one of three things:
-
-   1) The name of a real programming language.
-   2) NULL, indicating that no one has figured out
-   what it is yet.
-   3) '*', indicating that the file should be passed
-   to the linker.  */
-struct infile
-{
-  const char *name;
-  const char *language;
-  struct compiler *incompiler;
-  bool compiled;
-  bool preprocessed;
-  bool artificial;
-};
-
-/* Also a vector of input files specified.  */
-
-static struct infile *infiles;
-
-int n_infiles;
-
-static int n_infiles_alloc;
 
 /* True if undefined environment variables encountered during spec processing
    are ok to ignore, typically when we're running for --help or --version.  */
@@ -3999,6 +4365,8 @@ alloc_infile (void)
     {
       n_infiles_alloc = 16;
       infiles = XNEWVEC (struct infile, n_infiles_alloc);
+      memset (infiles, 0x00, sizeof (*infiles) * n_infiles_alloc);
+
     }
   else if (n_infiles_alloc == n_infiles)
     {
@@ -5168,6 +5536,9 @@ process_command (unsigned int decoded_options_count,
       switch (decoded_options[j].opt_index)
 	{
 	case OPT_S:
+	  have_S = 1;
+	  have_c = 1;
+	  break;
 	case OPT_c:
 	case OPT_E:
 	  have_c = 1;
@@ -5963,6 +6334,26 @@ static int input_from_pipe;
    arguments.  */
 static const char *suffix_subst;
 
+/* Allocate the argument vector.  */
+
+static void
+alloc_args (void)
+{
+  argbuf.create (10);
+  at_file_argbuf.create (10);
+}
+
+/* Clear out the vector of arguments (after a command is executed).  */
+
+static void
+clear_args (void)
+{
+  argbuf.truncate (0);
+  at_file_argbuf.truncate (0);
+  output_file_index = -1;
+  next_arg_is_asm_input = false;
+}
+
 /* If there is an argument being accumulated, terminate it and store it.  */
 
 static void
@@ -5989,9 +6380,17 @@ end_going_arg (void)
 	  store_arg ("--script", false, false);
 	  string = full_script_path;
 	}
+      if (next_arg_is_asm_input && !in_at_file)
+	{
+	  asm_input_index = argbuf.length ();
+	  next_arg_is_asm_input = false;
+	}
       store_arg (string, delete_this_arg, this_is_output_file);
       if (this_is_output_file)
-	outfiles[input_file_number] = string;
+	{
+	  outfiles[input_file_number] = string;
+	  output_file_index = argbuf.length () - 1;
+	}
       arg_going = 0;
     }
 }
@@ -6760,11 +7159,14 @@ do_spec_1 (const char *spec, int inswitch, const char *soft_matched_part)
 		  open_at_file ();
 
 		for (i = 0; (int) i < n_infiles; i++)
-		  if (compile_input_file_p (&infiles[i]))
-		    {
-		      store_arg (infiles[i].name, 0, 0);
-		      infiles[i].compiled = true;
-		    }
+		  {
+		    current_infile = &infiles[i];
+		    if (compile_input_file_p (current_infile))
+		      {
+			store_arg (current_infile->name, 0, 0);
+			current_infile->compiled = true;
+		      }
+		  }
 
 		if (at_file_supplied)
 		  close_at_file ();
@@ -6900,8 +7302,12 @@ do_spec_1 (const char *spec, int inswitch, const char *soft_matched_part)
 	      end_going_arg ();
 	      /* If any args were output, mark the last one for deletion
 		 on failure.  */
-	      if (argbuf.length () != cur_index)
-		record_temp_file (argbuf.last (), 0, 1);
+	      unsigned int len = argbuf.length ();
+	      if (len != cur_index)
+		{
+		  output_file_index = len - 1;
+		  record_temp_file (argbuf.last (), 0, 1);
+		}
 	      break;
 	    }
 
@@ -7249,6 +7655,8 @@ eval_spec_function (const char *func, const char *args,
   int save_this_is_library_file;
   int save_input_from_pipe;
   int save_this_is_linker_script;
+  int save_output_file_index;
+  int save_asm_input_index;
   const char *save_suffix_subst;
 
   int save_growing_size;
@@ -7267,6 +7675,8 @@ eval_spec_function (const char *func, const char *args,
   save_this_is_library_file = this_is_library_file;
   save_this_is_linker_script = this_is_linker_script;
   save_input_from_pipe = input_from_pipe;
+  save_output_file_index = output_file_index;
+  save_asm_input_index = asm_input_index;
   save_suffix_subst = suffix_subst;
 
   /* If we have some object growing now, finalize it so the args and function
@@ -7305,6 +7715,8 @@ eval_spec_function (const char *func, const char *args,
   this_is_library_file = save_this_is_library_file;
   this_is_linker_script = save_this_is_linker_script;
   input_from_pipe = save_input_from_pipe;
+  output_file_index = save_output_file_index;
+  asm_input_index = save_asm_input_index;
   suffix_subst = save_suffix_subst;
 
   if (save_growing_size > 0)
@@ -9270,6 +9682,7 @@ driver::do_spec_on_infiles () const
   for (i = 0; (int) i < n_infiles; i++)
     {
       int this_file_error = 0;
+      current_infile = &infiles[i];
 
       /* Tell do_spec what to substitute for %i.  */
 
@@ -9389,12 +9802,15 @@ driver::do_spec_on_infiles () const
       int i;
 
       for (i = 0; i < n_infiles ; i++)
-	if (infiles[i].incompiler
-	    || (infiles[i].language && infiles[i].language[0] != '*'))
-	  {
-	    set_input (infiles[i].name);
-	    break;
-	  }
+	{
+	  current_infile = &infiles[i];
+	  if (infiles[i].incompiler
+	      || (infiles[i].language && infiles[i].language[0] != '*'))
+	    {
+	      set_input (infiles[i].name);
+	      break;
+	    }
+	}
     }
 
   if (!seen_error ())
@@ -9416,11 +9832,31 @@ driver::maybe_run_linker (const char *argv0) const
   int linker_was_run = 0;
   int num_linker_inputs;
 
-  /* Determine if there are any linker input files.  */
-  num_linker_inputs = 0;
-  for (i = 0; (int) i < n_infiles; i++)
-    if (explicit_link_files[i] || outfiles[i] != NULL)
-      num_linker_inputs++;
+  /* Set outfiles to be the temporary object vector.  */
+  const char **outfiles_holder = outfiles;
+  int n_infiles_holder = n_infiles;
+  bool outfiles_switched = false;
+  if (temp_object_files.length () > 0)
+    {
+      /* Insert explicit link files into the temp object vector.  */
+
+      for (i = 0; (int) i < n_infiles; i++)
+	if (explicit_link_files[i] && outfiles[i] != NULL)
+	  temp_object_files.safe_push (outfiles[i]);
+
+      num_linker_inputs = n_infiles = temp_object_files.length ();
+      temp_object_files.safe_push (NULL); /* the NULL sentinel.  */
+      outfiles = temp_object_files.address ();
+    }
+  else /* Fall back to the old method.  */
+    {
+
+      /* Determine if there are any linker input files.  */
+      num_linker_inputs = 0;
+      for (i = 0; (int) i < n_infiles; i++)
+	if (explicit_link_files[i] || outfiles[i] != NULL)
+	  num_linker_inputs++;
+    }
 
   /* Arrange for temporary file names created during linking to take
      on names related with the linker output rather than with the
@@ -9525,9 +9961,12 @@ driver::maybe_run_linker (const char *argv0) const
     }
 
   /* If options said don't run linker,
-     complain about input files to be given to the linker.  */
+     complain about input files to be given to the linker.
+     When fsplit-arg is active, the linker will run and this if
+     will not be triggered.  */
 
-  if (! linker_was_run && !seen_error ())
+  if (!outfiles_switched && !linker_was_run && !seen_error ()
+      && temp_object_files.length () == 0)
     for (i = 0; (int) i < n_infiles; i++)
       if (explicit_link_files[i]
 	  && !(infiles[i].language && infiles[i].language[0] == '*'))
@@ -9540,6 +9979,13 @@ driver::maybe_run_linker (const char *argv0) const
 	       option).  */
 	    error ("%s: linker input file not found: %m", outfiles[i]);
 	}
+
+  if (outfiles_switched)
+    {
+      /* Undo our changes.  */
+      outfiles = outfiles_holder;
+      n_infiles = n_infiles_holder;
+    }
 }
 
 /* The end of "main".  */
@@ -11459,6 +11905,28 @@ join_spec_func (int argc, const char **argv)
   return quote_spec (xstrdup (result));
 }
 
+static const char *
+split_outputs_spec_function (int, const char **)
+{
+  const char *tempname = make_temp_file ("additional-asm");
+  record_temp_file (tempname, true, true);
+  current_infile->temp_additional_asm = tempname;
+
+  /* Remove file, once we may not even need it and create it later.  */
+  remove (tempname);
+
+  return concat ("-fsplit-outputs=", tempname, NULL);
+}
+
+static const char *
+asm_input_spec_function (int argc, const char **argv)
+{
+  gcc_assert (argc == 1);
+
+  next_arg_is_asm_input = true;
+  return argv[0];
+}
+
 /* If any character in ORIG fits QUOTE_P (_, P), reallocate the string
    so as to precede every one of them with a backslash.  Return the
    original string or the reallocated one.  */
@@ -11641,6 +12109,7 @@ driver::finalize ()
   linker_options.truncate (0);
   assembler_options.truncate (0);
   preprocessor_options.truncate (0);
+  temp_object_files.truncate (0);
 
   path_prefix_reset (&exec_prefixes);
   path_prefix_reset (&startfile_prefixes);
