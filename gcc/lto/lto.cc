@@ -608,7 +608,7 @@ do_whole_program_analysis (void)
   /* Find out statics that need to be promoted
      to globals with hidden visibility because they are accessed from multiple
      partitions.  */
-  lto_promote_cross_file_statics ();
+  lto_promote_cross_file_statics (true);
   offload_handle_link_vars ();
   if (dump_file)
      dump_end (partition_dump_id, dump_file);
