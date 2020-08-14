@@ -5822,7 +5822,7 @@ public:
       gcc_assert (n == 0);
       small_p = param;
     }
-  bool gate (function *) final override { return true; }
+  bool gate (function *) final override { return !(flag_ltrans && split_outputs); }
   unsigned int execute (function *) final override
     {
       ipa_free_fn_summary ();
