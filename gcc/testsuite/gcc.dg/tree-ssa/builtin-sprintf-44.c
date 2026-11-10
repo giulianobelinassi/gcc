@@ -58,16 +58,17 @@ get_unsigned (unsigned x)
 }
 
 /* Folded into calls to the itoa and utoa helpers, in a function that also
-   calls the user functions.  */
+   calls the user functions.  The formats stay within the default limit of
+   --param sprintf-fold-max-pieces.  */
 
 __attribute__ ((noipa)) void
 format_values (char *buf, char *buf2, int i, unsigned u)
 {
-  __builtin_sprintf (buf, "[%d,%u]", i, u);
+  __builtin_sprintf (buf, "%d,%u", i, u);
   itoa (i, SLOT (0), 10);
   utoa (u, SLOT (1), 10);
   itoagcc_strlen (i, SLOT (2), 10);
-  __builtin_sprintf (buf + __builtin_strlen (buf), "[%u,%d]", u, i);
+  __builtin_sprintf (buf + __builtin_strlen (buf), ";%u,%d", u, i);
   utoagcc_strlen (u, SLOT (3), 10);
   itoa_gcc_strlen (i, SLOT (4), 10);
   utoa_gcc_strlen (u, SLOT (5), 10);
@@ -79,7 +80,7 @@ main (void)
   char buf[64], buf2[32 * 6];
 
   format_values (buf, buf2, get_int (-7), get_unsigned (123));
-  if (__builtin_strcmp (buf, "[-7,123][123,-7]") != 0)
+  if (__builtin_strcmp (buf, "-7,123;123,-7") != 0)
     __builtin_abort ();
 
   CHECK_USER_FN (itoa, 0);
