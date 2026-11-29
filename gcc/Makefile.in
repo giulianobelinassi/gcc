@@ -1226,7 +1226,7 @@ POSTCOMPILE =
 endif
 
 .cc.o .c.o:
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 #
@@ -2660,7 +2660,7 @@ CFLAGS-c-family/c-pch.o += -DHOST_MACHINE=\"$(host)\" \
 	-DTARGET_MACHINE=\"$(target)\"
 
 default-c.o: config/default-c.cc
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 # Files used by all variants of C and some other languages.
@@ -2671,19 +2671,19 @@ prefix.o: $(BASEVER)
 # Files used by the D language front end.
 
 default-d.o: config/default-d.cc
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 # Files used by the JIT language front end.
 
 default-jit.o: config/default-jit.cc
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 # Files used by the Rust language front end.
 
 default-rust.o: config/default-rust.cc
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 # Language-independent files.
@@ -2776,11 +2776,11 @@ pass-instances.def: $(srcdir)/passes.def $(PASSES_EXTRA) \
 	  $(srcdir)/passes.def $(PASSES_EXTRA) > pass-instances.def
 
 $(out_object_file): $(out_file)
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 
 $(common_out_object_file): $(common_out_file)
-	$(COMPILE) $<
+	+$(COMPILE) $<
 	$(POSTCOMPILE)
 #
 # Generate header and source files from the machine description,
