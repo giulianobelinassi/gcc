@@ -2422,8 +2422,6 @@ maybe_compile_in_parallel (void)
       return false;
     }
 
-  /* Trick the compiler to think that we are in WPA.  */
-  flag_wpa = "";
   symtab_node::checking_verify_symtab_nodes ();
 
   /* Partition the program so that COMDATs get mapped to the same
@@ -2441,7 +2439,6 @@ maybe_compile_in_parallel (void)
      proceed with the default compilation method.  */
   if (ltrans_partitions.length () <= 1)
     {
-      flag_wpa = NULL;
       jobserver_finalize ();
       return false;
     }
@@ -2453,9 +2450,6 @@ maybe_compile_in_parallel (void)
 
   /* Check if we have variables being referenced across partitions.  */
   lto_check_usage_from_other_partitions ();
-
-  /* Trick the compiler to think we are not in WPA anymore.  */
-  flag_wpa = NULL;
 
   partitions = ltrans_partitions.length ();
   pids = XALLOCAVEC (pid_t, partitions);

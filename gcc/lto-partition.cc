@@ -2409,7 +2409,7 @@ lto_promote_cross_file_statics (bool promote)
 {
   unsigned i, n_sets;
 
-  gcc_assert (flag_wpa);
+  gcc_assert (flag_wpa || flag_parallel_jobs);
 
   lto_stream_offload_p = false;
   select_what_to_stream ();
