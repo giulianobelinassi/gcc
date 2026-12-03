@@ -4411,6 +4411,7 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
   if (!init_target_chars ())
     return false;
 
+  tree fn_strcpy = builtin_decl_implicit (BUILT_IN_STRCPY);
   tree fn_strlen = builtin_decl_implicit (BUILT_IN_STRLEN);
   tree fn_memcpy = builtin_decl_implicit (BUILT_IN_MEMCPY);
 
@@ -4421,7 +4422,7 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
   if (!gimple_vdef (stmt) && gimple_in_ssa_p (cfun))
     return false;
 
-  if (!fn_strlen || !fn_memcpy)
+  if (!fn_strcpy || !fn_strlen || !fn_memcpy)
     return false;
 
   /* Abort optimization in case the format string of the sprintf call has
@@ -4466,10 +4467,18 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
   bool use_itoa = false;
   bool use_utoa = false;
 
+  /* True if the original call has a left-hand side.  */
+  bool have_lhs = gimple_call_lhs (stmt) != NULL_TREE;
+
+  /* True if the terminating nul doesn't need to be stored.  */
+  bool skip_nul = false;
+
   /* Iterate on every found directive and "compile" into other, cheaper
      functions if possible.  */
-  for (const directive &dir : info.directives)
+  for (unsigned i = 0; i < num_pieces; i++)
     {
+      const directive &dir = info.directives[i];
+
       /* In case this string has a 'width' value, do not optimize because we
 	 still not support it.  */
       if (dir.width[0] >= 0 && dir.width[1] > 0)
@@ -4493,6 +4502,14 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	{
 	case PLAIN_STRING:
 	  {
+	    /* If we know we can skip the creation of the '\0' string then do
+	       so.  */
+	    if (*dir.beg == '\0' && skip_nul)
+	      {
+		gcc_assert (i + 1 == num_pieces);
+		continue;
+	      }
+
 	    /* If the format doesn't contain % args or %%, use plain
 	       memcpy.  */
 	    tree literal = dir.to_string_literal ();
@@ -4602,7 +4619,22 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 		  }
 		else
 		  {
-		    /* No precision.  */
+		    /* No precision.  If this is the last directive before the
+		       '\0' terminator, try to emit strcpy instead so we can
+		       avoid setting the '\0' and doing an additional sweep
+		       over the string.  The compiler can still try to fold this
+		       back into memcpy later if it sees it's better.  */
+		    if (!have_lhs && i + 2 == num_pieces)
+		      {
+			gimple_build (&stmts, loc, CFN_BUILT_IN_STRCPY,
+				      void_type_node, last_head, dir.arg);
+			skip_nul = true;
+
+			gimple *repl = gimple_seq_last_stmt (stmts);
+			copy_warning (repl, stmt);
+			break;
+		      }
+
 		    len = gimple_build (&stmts, loc, CFN_BUILT_IN_STRLEN,
 					size_type_node, dir.arg);
 		  }
@@ -4744,8 +4776,11 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	  goto fail;
 	}
 
+      /* skip_nul can only be enabled on the last non-\0 directive.  */
+      gcc_assert (!skip_nul || (!have_lhs && i + 2 >= num_pieces));
+
       /* Update the head pointer if necessary.  */
-      if (&dir != &last_dir)
+      if (&dir != &last_dir && !skip_nul)
 	{
 	  gcc_assert (len != NULL_TREE);
 	  /* LEN has type size_t but POINTER_PLUS_EXPR needs sizetype.  These
