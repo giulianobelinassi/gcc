@@ -3523,6 +3523,25 @@ sort_asm_files (vec <char *> *_lines)
     }
 }
 
+/* Return the name of a save-temps file for partition I of the assembler
+   file ASM_FILE, with suffix SUFFIX.  E.g. for "dir/foo.s", partition 2
+   and suffix ".o", return "dir/foo.part2.o".  */
+
+static char *
+save_temps_partition_name (const char *asm_file, int i, const char *suffix)
+{
+  const char *base = lbasename (asm_file);
+  const char *dot = strrchr (base, '.');
+  size_t len = dot ? (size_t) (dot - asm_file) : strlen (asm_file);
+  char num[32];
+
+  snprintf (num, sizeof (num), ".part%d", i);
+  char *stem = xstrndup (asm_file, len);
+  char *ret = concat (stem, num, suffix, NULL);
+  free (stem);
+  return ret;
+}
+
 /* Append -fsplit-output=<tempfile> to all calls to compilers.  Return true
    if a additional call to LD is required to merge the resulting files.  */
 
@@ -3593,8 +3612,19 @@ append_split_outputs (extra_arg_storer *storer,
       for (i = 0; i < n_commands; i++)
 	{
 	  const char **argv = storer->create_new (orig_argc + 1);
-	  const char *temp_obj = make_temp_file ("additional-obj.o");
-	  record_temp_file (temp_obj, true, true);
+	  const char *temp_obj;
+
+	  if (save_temps_flag)
+	    /* Keep the partition objects, named after the assembler file that
+	       would be saved without parallel compilation (foo.s ->
+	       foo.part0.o).  Not freed: it is pushed into TEMP_OBJECT_FILES,
+	       which the final link uses.  */
+	    temp_obj = save_temps_partition_name (orig_argv[asm_input_index], i,
+						  TARGET_OBJECT_SUFFIX);
+	  else
+	    temp_obj = make_temp_file ("additional-obj.o");
+
+	  record_temp_file (temp_obj, !save_temps_flag, !save_temps_flag);
 	  record_temp_file (additional_asm_files[i], true, true);
 
 	  memcpy (argv, orig_argv, (orig_argc + 1) * sizeof (const char *));
