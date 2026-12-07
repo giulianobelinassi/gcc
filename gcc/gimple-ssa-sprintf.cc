@@ -4425,6 +4425,13 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
   if (!fn_strcpy || !fn_strlen || !fn_memcpy)
     return false;
 
+  /* In C++, in possible scenarios where sprintf is declared without the
+     NOTHROW keyword and you pass -fnon-call-exceptions, the original
+     call can be marked as throwing, and we are not prepared to deal with
+     such cute scenario.  */
+  if (stmt_ends_bb_p (stmt))
+    return false;
+
   /* Abort optimization in case the format string of the sprintf call has
      more pieces than allowed by --param sprintf-fold-max-pieces, which by
      default is 5, or 2 with -Os and -Oz.  Each directive, each plain part of
@@ -4472,6 +4479,11 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 
   /* True if the terminating nul doesn't need to be stored.  */
   bool skip_nul = false;
+
+  /* The type 'const char *'.  */
+  tree const_char_ptr_type
+    = build_pointer_type (build_qualified_type (char_type_node,
+						TYPE_QUAL_CONST));
 
   /* Iterate on every found directive and "compile" into other, cheaper
      functions if possible.  */
@@ -4539,8 +4551,9 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	      goto fail;
 
 	    /* Don't fold calls with source arguments of invalid (nonpointer)
-	       types.  */
-	    if (!POINTER_TYPE_P (TREE_TYPE (dir.arg)))
+	       types, or cute address spaces.  */
+	    if (!useless_type_conversion_p (const_char_ptr_type,
+					    TREE_TYPE (dir.arg)))
 	      goto fail;
 
 	    /* In case the precision lower and upper bound don't match, this
@@ -4562,9 +4575,15 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	       maximum.  However, I experimented with glibc and it doesn't
 	       allow greater precision than INT_MAX.
 
+	       And some cute targets may have smaller `size_t` than `int`, and
+	       we are eventually converting to `size_t`, so check that as
+	       well.
+
 	       Either way, let's steer clear of this edge case.  */
 	    if (dir.prec[1] >= 0
-		&& (unsigned HOST_WIDE_INT) dir.prec[1] > target_int_max ())
+		&& ((unsigned HOST_WIDE_INT) dir.prec[1] > target_int_max ()
+		    || ((unsigned HOST_WIDE_INT) dir.prec[1]
+			> target_size_max ())))
 	      goto fail;
 
 	    /* In case the format for %s has any length specifier, then quickly
@@ -4574,7 +4593,7 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 
 	    /* Check if we can find the length of the string in compilation
 	       time.  */
-	    tree strlen_cst = c_strlen (dir.arg, 1);
+	    tree strlen_cst = c_strlen (dir.arg, 2);
 	    if (strlen_cst
 		&& TREE_CODE (strlen_cst) == INTEGER_CST
 		&& tree_fits_shwi_p (strlen_cst))
