@@ -2423,12 +2423,17 @@ maybe_compile_in_parallel (void)
     }
 
   symtab_node::checking_verify_symtab_nodes ();
-
+#if 0
   /* Partition the program so that COMDATs get mapped to the same
      partition.  If promote_statics is true, it also maps statics
      to the same partition.  If balance is true, try to balance the
      partitions for compilation performance.  */
   lto_merge_comdat_map (balance, promote_statics, num_jobs);
+#else
+  lto_1_to_1_map ();
+  promote_statics = true;
+#endif
+
 
   /* AUX pointers are used by partitioning code to bookkeep number of
      partitions symbol is in.  This is no longer needed.  */
