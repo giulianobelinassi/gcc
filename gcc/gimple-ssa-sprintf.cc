@@ -5020,13 +5020,6 @@ build_conversion_fn_decl (const char *name, tree val_type)
   DECL_CHAIN (str_param_decl) = val_param_decl;
   DECL_ARGUMENTS (fn_decl) = str_param_decl;
 
-  /* make_decl_one_only sets TREE_PUBLIC too but we need it set before
-     computing the assembler name.  Otherwise, with LTO, the name would be
-     made unique by appending a number to it and the copies wouldn't get
-     merged.  */
-  TREE_PUBLIC (fn_decl) = 1;
-  make_decl_one_only (fn_decl, DECL_ASSEMBLER_NAME (fn_decl));
-
   return fn_decl;
 }
 
@@ -5077,6 +5070,14 @@ emit_itoa_utoa_body (bool sign)
   gcc_checking_assert (supports_one_only ());
 
   tree fn_decl = get_itoa_utoa_decl (sign);
+
+  /* make_decl_one_only sets TREE_PUBLIC too but we need it set before
+     computing the assembler name.  Otherwise, with LTO, the name would be
+     made unique by appending a number to it and the copies wouldn't get
+     merged.  Do it here, in this function, so we don't leak a symbol to
+     the symbol table in case we decide to bail out while optimizing.  */
+  TREE_PUBLIC (fn_decl) = 1;
+  make_decl_one_only (fn_decl, DECL_ASSEMBLER_NAME (fn_decl));
 
   tree str_param_decl = DECL_ARGUMENTS (fn_decl);
   tree str_type = TREE_TYPE (str_param_decl);
