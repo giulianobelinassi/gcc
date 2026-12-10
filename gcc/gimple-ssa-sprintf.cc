@@ -4526,15 +4526,28 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	       memcpy.  */
 	    tree literal = dir.to_string_literal ();
 
-	    size_t dir_len = dir.len;
+	    /* Length that will be passed to the memcpy call.  */
+	    tree memcpy_len;
 
 	    /* Create a tree node with the length of the string.  */
-	    len = build_int_cst (size_type_node, dir_len);
+	    len = build_int_cst (size_type_node, dir.len);
+
+	    /* Check if this is the last directive before the ending '\0'
+	       token.  If that is the case, then we can skip the emission
+	       of the '\0' on string end because it is already in the
+	       format string itself.  */
+	    if (i + 2 == num_pieces)
+	      {
+		skip_nul = true;
+		memcpy_len = build_int_cst (size_type_node, dir.len + 1);
+	      }
+	    else
+	      memcpy_len = len;
 
 	    /* Convert sprintf (str, fmt) into memcpy (str, fmt, len) when
 	       'format' is known to contain no % formats.  */
 	    gimple_build (&stmts, loc, CFN_BUILT_IN_MEMCPY, void_type_node,
-			  last_head, literal, len);
+			  last_head, literal, memcpy_len);
 	    gimple *repl = gimple_seq_last_stmt (stmts);
 
 	    /* Propagate the NO_WARNING bit to avoid issuing the same warning
@@ -4591,6 +4604,11 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	    if (dir.modifier != FMT_LEN_none)
 	      goto fail;
 
+	    /* Length to be passed to memcpy.  It may be != than LEN because we
+	       may decide to add +1 to it to copy the '\0' from the origin
+	       string.  */
+	    tree memcpy_len = NULL_TREE;
+
 	    /* Check if we can find the length of the string in compilation
 	       time.  */
 	    tree strlen_cst = c_strlen (dir.arg, 2);
@@ -4609,6 +4627,17 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 		  clamped_len = unclamped_len;
 
 		len = build_int_cst (size_type_node, clamped_len);
+
+		/* Check if it is safe to add +1 to copy the '\0' from the input
+		   string.  */
+		if (i + 2 == num_pieces && clamped_len == unclamped_len)
+		  {
+		    skip_nul = true;
+		    memcpy_len = build_int_cst (size_type_node,
+						clamped_len + 1);
+		  }
+		else
+		  memcpy_len = len;
 	      }
 	    else
 	      {
@@ -4627,6 +4656,7 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 
 		    len = gimple_build (&stmts, loc, CFN_BUILT_IN_STRNLEN,
 					size_type_node, dir.arg, precision);
+		    memcpy_len = len;
 
 		    gimple *strnlencall = gimple_seq_last_stmt (stmts);
 		    /* At a later pass we might find out that the string length
@@ -4645,24 +4675,35 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 		       back into memcpy later if it sees it's better.  */
 		    if (!have_lhs && i + 2 == num_pieces)
 		      {
+			/* The '\0' MUST BE at the end of dir.beg.  */
+			gcc_assert (*(dir.beg + dir.len) == '\0');
+
 			gimple_build (&stmts, loc, CFN_BUILT_IN_STRCPY,
 				      void_type_node, last_head, dir.arg);
 			skip_nul = true;
 
 			gimple *repl = gimple_seq_last_stmt (stmts);
 			copy_warning (repl, stmt);
-			break;
+
+			/* Short circuit out of the loop.  This is the last
+			   directive before the '\0' directive, and we know
+			   to not need to update last_head because we won't
+			   need the return value.  */
+			goto skip_further_directives;
 		      }
 
 		    len = gimple_build (&stmts, loc, CFN_BUILT_IN_STRLEN,
 					size_type_node, dir.arg);
+		    memcpy_len = len;
 		  }
 	      }
+
+	    gcc_assert (memcpy_len != NULL_TREE);
 
 	    /* Convert sprintf (str1, "%s", str2) into
 	       memcpy (str1, str2, len).  */
 	    gimple_build (&stmts, loc, CFN_BUILT_IN_MEMCPY, void_type_node,
-			  last_head, dir.arg, len);
+			  last_head, dir.arg, memcpy_len);
 	    gimple *repl = gimple_seq_last_stmt (stmts);
 
 	    /* Propagate the NO_WARNING bit to avoid issuing the same warning
@@ -4719,11 +4760,21 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 		/* Build a string literal holding the value in decimal.  */
 		size_t str_len;
 		tree addr_str = int_cst_to_string_literal (dir.arg, &str_len);
+		len = build_int_cst (size_type_node, str_len);
+
+		/* Check if we can +1 to the memcpy len to include the '\0'.  */
+		tree memcpy_len;
+		if (i + 2 == num_pieces)
+		  {
+		    memcpy_len = build_int_cst (size_type_node, str_len + 1);
+		    skip_nul = true;
+		  }
+		else
+		  memcpy_len = len;
 
 		/* Emit the memcpy.  */
-		len = build_int_cst (size_type_node, str_len);
 		gimple_build (&stmts, loc, CFN_BUILT_IN_MEMCPY, void_type_node,
-			      last_head, addr_str, len);
+			      last_head, addr_str, memcpy_len);
 		gimple *repl = gimple_seq_last_stmt (stmts);
 
 		/* Propagate the NO_WARNING bit to avoid issuing the same
@@ -4795,11 +4846,11 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 	  goto fail;
 	}
 
-      /* skip_nul can only be enabled on the last non-\0 directive.  */
-      gcc_assert (!skip_nul || (!have_lhs && i + 2 >= num_pieces));
+      /* Make sure we didn't set skip_nul too early.  */
+      gcc_assert (!skip_nul || i + 2 == num_pieces);
 
       /* Update the head pointer if necessary.  */
-      if (&dir != &last_dir && !skip_nul)
+      if (&dir != &last_dir)
 	{
 	  gcc_assert (len != NULL_TREE);
 	  /* LEN has type size_t but POINTER_PLUS_EXPR needs sizetype.  These
@@ -4809,6 +4860,8 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
 				    char_ptr_type, last_head, off);
 	}
     }
+
+ skip_further_directives:
 
   /* All directives are supported.  Emit the helpers that are used.  */
   if (use_itoa)
