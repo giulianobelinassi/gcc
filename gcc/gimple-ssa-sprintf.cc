@@ -4387,6 +4387,44 @@ try_substitute_return_value (gimple_stmt_iterator *gsi,
   return removed;
 }
 
+/* EXPERIMENT: append a record of the sprintf call STMT described by INFO
+   being replaced by the statements in REPL to /tmp/sprintf.log.  The record
+   is built in memory and appended with a single write so that records from
+   parallel compilations do not interleave.  */
+
+static void
+log_sprintf_fold (const call_info &info, gimple *stmt, gimple_seq repl)
+{
+  char *text = NULL;
+  size_t size = 0;
+  FILE *mem = open_memstream (&text, &size);
+  if (!mem)
+    return;
+
+  expanded_location xloc = expand_location (gimple_location (stmt));
+  fprintf (mem, "=== %s:%d:%d: in function '%s' (main input: %s)\n",
+	   xloc.file ? xloc.file : "<unknown>", xloc.line, xloc.column,
+	   current_function_name (),
+	   main_input_filename ? main_input_filename : "<unknown>");
+  fprintf (mem, "format: \"%s\" (%u pieces)\n", info.fmtstr,
+	   info.directives.length ());
+  fprintf (mem, "original:\n  ");
+  print_gimple_stmt (mem, stmt, 0, TDF_NONE);
+  fprintf (mem, "replacement:\n");
+  print_gimple_seq (mem, repl, 2, TDF_NONE);
+  fprintf (mem, "\n");
+  fclose (mem);
+
+  int fd = open ("/tmp/sprintf.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0)
+    {
+      ssize_t written = write (fd, text, size);
+      (void) written;
+      close (fd);
+    }
+  free (text);
+}
+
 /* Try to replace the sprintf call at *GSI, described by INFO, with
    a sequence of simpler statements, such as calls to memcpy and strlen,
    that write the same output to the destination.
@@ -4889,6 +4927,10 @@ try_simplify_call_sprintf (const call_info &info, gimple_stmt_iterator *gsi)
       gassign *assign2 = gimple_build_assign (lhs, len);
       gimple_seq_add_stmt_without_update (&stmts, assign2);
     }
+
+  /* EXPERIMENT: record the fold in /tmp/sprintf.log.  Must be done before
+     the sequence is spliced into the basic block.  */
+  log_sprintf_fold (info, stmt, stmts);
 
   /* Fold the created list of stmts replacing the original call.  */
   gsi_replace_with_seq_vops (gsi, stmts);
